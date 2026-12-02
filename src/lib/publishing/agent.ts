@@ -2,7 +2,8 @@ import 'server-only';
 import { createHash } from 'node:crypto';
 import type OpenAI from 'openai';
 import { agentArguments, canConfirmSeenPreview, type AgentToolName } from './agent-contract';
-import { coverForOperation, editorMessage } from './image-context';
+import { coverForNewDraft, coverForOperation, editorMessage } from './image-context';
+import { resolveSuppliedText } from './draft-integrity';
 import { pollAgentResponse, startAgentResponse } from './agent-openai';
 import type { AgentJob, AgentContext, QueuedImage } from './agent-schema';
 import { prepareArticle, prepareCover } from './article';
@@ -81,10 +82,13 @@ async function executeTool(name: AgentToolName, raw: unknown, turn: Turn, contex
     await postReviewPreview(thread, review, config.siteUrl); return { status: 'preview shown', id: review.id };
   }
   if (name === 'create_draft') {
+    const args = agentArguments.create_draft.parse(raw);
+    // Resolve inputs before marking the thread busy, so a missing text or image fails cleanly.
+    const suppliedText = resolveSuppliedText(args.supplied_text, turn.text, current.history);
+    const cover = coverForNewDraft(args.cover, turn.cover, turn.recentCover);
     await busy();
-    const { brief, research } = agentArguments.create_draft.parse(raw);
-    await enqueuePublishingJob({ context: operation, request: brief, research: research ?? true, cover: turn.cover });
-    return { status: 'draft preparation queued; await preview' };
+    await enqueuePublishingJob({ context: operation, request: args.brief, suppliedText, preserveWording: Boolean(suppliedText) && args.preserve_wording !== false, research: args.research ?? true, cover });
+    return { status: 'draft preparation queued; await preview', suppliedTextCharacters: suppliedText?.length ?? 0, cover: cover ? 'uploaded image' : 'generated artwork' };
   }
   if (name === 'prepare_delete') {
     await busy();
@@ -106,6 +110,7 @@ async function executeTool(name: AgentToolName, raw: unknown, turn: Turn, contex
     await postReviewPreview(thread, prepared, config.siteUrl);
     if (await conversations.cancelled(context.jobId) || await conversations.cancelled(operationId)) { await reviews.save({ ...prepared, status: 'cancelled' }); return { status: 'cancelled' }; }
     await conversations.select(context.threadId, prepared.id);
+    await conversations.note(context.threadId, `Preview ${prepared.id} shown: update of live article ${slug}.`);
     return { status: 'live article copied to editable preview', draft };
   }
   if (!review || review.kind === 'delete' || review.status !== 'pending' || review.expiresAt <= Date.now()) throw new Error('There is no current editable draft. Prepare an update or a new article first.');

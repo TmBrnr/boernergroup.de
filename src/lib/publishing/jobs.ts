@@ -13,7 +13,9 @@ import { MAX_BRIEF_LENGTH } from './commands';
 import { canManageArticles, getPublishingConfig } from './config';
 import { isChangeLive } from './deployment';
 import { friendlyError } from './errors';
-import { deleteArticle, publishArticle, readPublishedArticle } from './github';
+import { deleteArticle, isArticleSlugTaken, publishArticle, readPublishedArticle } from './github';
+import { checkDraftFidelity, MAX_MESSAGE_LENGTH } from './draft-integrity';
+import { slugify } from '@/lib/utils';
 import { MAX_RESEARCH_POLL_COUNT, normalizeResearchContext, type ResearchResult } from './research-result';
 import { pollDraftArticle, pollResearchTopic, startDraftArticle, startResearchTopic } from './openai';
 import { postReviewPreview } from './review-card';
@@ -27,6 +29,7 @@ import { processRevision, failRevision } from './revision';
 import { getConversationStore } from './reviews';
 const POLL_DELAY_SECONDS = 10;
 const MAX_POLL_COUNT = 54;
+const DEPLOY_HOOK_AFTER_POLLS = 18;
 const contextSchema = z.object({ jobId: z.string().regex(/^[a-f0-9]{32}$/), threadId: z.string().min(1).max(256), requestedBy: z.string().min(1).max(128) });
 const slugSchema = z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
 const attachmentSchema = z.object({
@@ -36,7 +39,7 @@ const attachmentSchema = z.object({
 });
 const researchSchema = z.preprocess(normalizeResearchContext, z.object({ brief: z.string(), sources: z.array(z.string()) }));
 const targetSchema = z.object({ slug: slugSchema, sha: z.string(), raw: z.string() });
-const draftingFields = { context: contextSchema, request: z.string().min(1).max(MAX_BRIEF_LENGTH), cover: attachmentSchema.optional(), slug: slugSchema.optional() };
+const draftingFields = { context: contextSchema, request: z.string().min(1).max(MAX_BRIEF_LENGTH), suppliedText: z.string().max(MAX_MESSAGE_LENGTH).optional(), preserveWording: z.boolean().optional(), cover: attachmentSchema.optional(), slug: slugSchema.optional() };
 const pollingFields = { ...draftingFields, target: targetSchema.optional(), responseId: z.string().min(1), pollCount: z.number().int().nonnegative() };
 const publishingJobSchema = z.discriminatedUnion('stage', [
   z.object({ stage: z.literal('publish-start'), ...draftingFields, research: z.boolean().default(true) }),
@@ -53,7 +56,7 @@ export type PublishingJobContext = z.infer<typeof contextSchema>;
 
 const enqueue = enqueueJob;
 
-export async function enqueuePublishingJob(input: { context: PublishingJobContext; request: string; cover?: QueuedCover; slug?: string; research?: boolean }) {
+export async function enqueuePublishingJob(input: { context: PublishingJobContext; request: string; suppliedText?: string; preserveWording?: boolean; cover?: QueuedCover; slug?: string; research?: boolean }) {
   await enqueue({ stage: 'publish-start', ...input });
 }
 export async function enqueueDeletionJob(input: { context: PublishingJobContext; slug: string }) {
@@ -73,6 +76,32 @@ export async function readQueuedCover(cover: QueuedCover, threadId: string): Pro
   else if (attachment.data instanceof Blob) bytes = Buffer.from(await attachment.data.arrayBuffer());
   else throw new Error('Slack did not make the attached image available to download.');
   return prepareCover(bytes, attachment.size);
+}
+
+// Stops a draft without a preview: tells the user why, frees the thread and
+// records the outcome for the agent. Used for expected outcomes, not crashes.
+async function abandonDraft(context: PublishingJobContext, message: string, status: string) {
+  const conversations = await getConversationStore();
+  await conversations.locked(context.threadId, async () => {
+    const current = await conversations.get(context.threadId);
+    if (current.busyJobId === context.jobId) await conversations.save(context.threadId, { ...current, busyJobId: undefined });
+  });
+  await getPublishingChat().thread(context.threadId).post(message);
+  await conversations.note(context.threadId, status);
+}
+
+// Optional safety net for missed Git deployments: a Vercel deploy hook rebuilds the branch.
+async function triggerDeployHook(): Promise<boolean> {
+  const url = process.env.VERCEL_DEPLOY_HOOK_URL?.trim();
+  if (!url || !/^https:\/\/api\.vercel\.com\//.test(url)) return false;
+  try {
+    const response = await fetch(url, { method: 'POST', signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) console.warn('Vercel deploy hook failed', { status: response.status });
+    return response.ok;
+  } catch (error) {
+    console.warn('Vercel deploy hook unavailable', error);
+    return false;
+  }
 }
 
 async function processJob(job: PublishingJob): Promise<void> {
@@ -104,6 +133,7 @@ async function processJob(job: PublishingJob): Promise<void> {
       await store.save({ ...review, status: 'committed', commitUrl });
       await enqueue({ stage: 'deployment-poll', context: job.context, pollCount: 0 }, POLL_DELAY_SECONDS);
       await thread.post(`Confirmed change committed. The website is deploying; the live change is not verified yet. Recovery history: ${commitUrl}`);
+      await (await getConversationStore()).note(job.context.threadId, `Preview ${review.id} (${review.kind} ${review.slug}) committed to the repository: ${commitUrl}. Live check pending.`);
     });
     return;
   }
@@ -113,13 +143,21 @@ async function processJob(job: PublishingJob): Promise<void> {
       const review = await store.get(job.context.jobId);
       if (!review || review.status !== 'committed' || review.threadId !== job.context.threadId) return;
       let live = false;
-      try { live = await isChangeLive(review, config.siteUrl); } catch (error) { console.warn('Live article check unavailable', error); }
+      let checked = false;
+      try { live = await isChangeLive(review, config.siteUrl); checked = true; } catch (error) { console.warn('Live article check unavailable', error); }
       if (!live) {
         if (job.pollCount >= MAX_POLL_COUNT) {
-          const failure = 'The change is committed, but the live website did not reflect it within 9 minutes. An administrator should check the deployment. Do not repeat the change.';
+          const failure = `The change is committed, but the live website did not reflect it within 9 minutes${review.deployHookRequested ? ', even after a rebuild was requested' : ''}. An administrator should check the Vercel deployment. Do not repeat the change; ask me to update the article if it needs changes.`;
           await store.save({ ...review, failure });
           await thread.post(`${failure} Recovery history: ${review.commitUrl}`);
+          await (await getConversationStore()).note(job.context.threadId, `Preview ${review.id} (${review.kind} ${review.slug}) is committed but was not live after 9 minutes. The article file exists in the repository, so a new article with the same title will clash; use prepare_update for ${review.slug}.`);
         } else {
+          // A missed Git webhook leaves no deployment at all. Request one rebuild after 3 minutes.
+          // The flag is saved before the call, so a retried delivery never requests a second rebuild.
+          if (checked && job.pollCount >= DEPLOY_HOOK_AFTER_POLLS && !review.deployHookRequested && process.env.VERCEL_DEPLOY_HOOK_URL?.trim()) {
+            await store.save({ ...review, deployHookRequested: true });
+            await triggerDeployHook();
+          }
           await enqueue({ ...job, pollCount: job.pollCount + 1 }, POLL_DELAY_SECONDS);
         }
         return;
@@ -133,6 +171,7 @@ async function processJob(job: PublishingJob): Promise<void> {
         ])],
       }));
       await store.save({ ...review, status: 'completed', failure: undefined });
+      await (await getConversationStore()).note(job.context.threadId, `Preview ${review.id} (${review.kind} ${review.slug}) verified on the live website.`);
     });
     return;
   }
@@ -157,6 +196,7 @@ async function processJob(job: PublishingJob): Promise<void> {
     await postReviewPreview(thread, review, config.siteUrl);
     if (await conversations.cancelled(job.context.jobId)) { await store.save({ ...review, status: 'cancelled' }); return; }
     await conversations.select(job.context.threadId, review.id);
+    await conversations.note(job.context.threadId, `Preview ${review.id} shown: deletion of live article ${job.slug}.`);
     return;
   }
 
@@ -166,17 +206,18 @@ async function processJob(job: PublishingJob): Promise<void> {
       : 'Preparing the draft from your supplied content. No additional research sources are available.');
     const preparedCover = job.cover ? await readQueuedCover(job.cover, job.context.threadId) : undefined;
     const request = target ? `${job.request}\n\nRevise this existing article, preserving content unaffected by the requested changes:\n${target.raw}` : job.request;
-    const response = await startDraftArticle({ request, research, coverDataUrl: preparedCover?.dataUrl, config, idempotencyKey: job.context.jobId });
-    await enqueue({ stage: 'draft-poll', context: job.context, request: job.request, cover: job.cover, slug: job.slug, target, research, responseId: response.id, pollCount: 0 });
+    const response = await startDraftArticle({ request, suppliedText: job.suppliedText, preserveWording: job.preserveWording, research, coverDataUrl: preparedCover?.dataUrl, config, idempotencyKey: job.context.jobId });
+    await enqueue({ stage: 'draft-poll', context: job.context, request: job.request, suppliedText: job.suppliedText, preserveWording: job.preserveWording, cover: job.cover, slug: job.slug, target, research, responseId: response.id, pollCount: 0 });
   };
   if (job.stage === 'publish-start') {
     const existing = job.slug ? await readPublishedArticle(job.slug, config) : undefined;
     const target = existing && { slug: job.slug!, sha: existing.sha, raw: existing.raw };
     if (!job.research) { await prepareDraft(normalizeResearchContext(undefined), target); return; }
-    const request = target ? `${job.request}\n\nRevise the existing article below. Keep its subject and any content unaffected by the requested changes.\n\n${target.raw}` : job.request;
+    const brief = job.suppliedText ? `${job.request}\n\nSupplied article text:\n${job.suppliedText}` : job.request;
+    const request = target ? `${brief}\n\nRevise the existing article below. Keep its subject and any content unaffected by the requested changes.\n\n${target.raw}` : brief;
     const response = await startResearchTopic(request, config, job.context.jobId);
     if (!response) { await prepareDraft(normalizeResearchContext(undefined), target); return; }
-    await enqueue({ stage: 'research-poll', context: job.context, request: job.request, cover: job.cover, slug: job.slug, target, responseId: response.id, pollCount: 0 }, POLL_DELAY_SECONDS);
+    await enqueue({ stage: 'research-poll', context: job.context, request: job.request, suppliedText: job.suppliedText, preserveWording: job.preserveWording, cover: job.cover, slug: job.slug, target, responseId: response.id, pollCount: 0 }, POLL_DELAY_SECONDS);
     return;
   }
   if (job.stage === 'research-poll') {
@@ -186,8 +227,26 @@ async function processJob(job: PublishingJob): Promise<void> {
     return;
   }
   if (job.pollCount >= MAX_POLL_COUNT) throw new Error('OpenAI did not finish the background response before the preview deadline.');
-  const generated = await pollDraftArticle(job.responseId, config);
-  if (!generated) { await enqueue({ ...job, pollCount: job.pollCount + 1 }, POLL_DELAY_SECONDS); return; }
+  const output = await pollDraftArticle(job.responseId, config);
+  if (!output) { await enqueue({ ...job, pollCount: job.pollCount + 1 }, POLL_DELAY_SECONDS); return; }
+  if (output.blockingIssue !== null) {
+    await abandonDraft(job.context, `I have not prepared a preview. ${output.blockingIssue}`, `Draft ${job.context.jobId} stopped without a preview. The writer asked: ${output.blockingIssue}`);
+    return;
+  }
+  const generated = output.draft;
+  // Only text meant to be published as written is held to the fidelity check.
+  const fidelity = checkDraftFidelity(job.preserveWording ? job.suppliedText : undefined, generated.body);
+  if (!fidelity.ok) {
+    await abandonDraft(job.context, `I have not prepared a preview because the draft did not keep your text. ${fidelity.reason} Please ask me again; nothing was published.`, `Draft ${job.context.jobId} was rejected by the fidelity check: ${fidelity.reason}`);
+    return;
+  }
+  if (!job.target) {
+    const slug = slugify(generated.title);
+    if (await isArticleSlugTaken(slug, config)) {
+      await abandonDraft(job.context, `An article already exists at ${config.siteUrl}/newsroom/${slug}, so I have not prepared a new one. Ask me to update that article with this text instead, and I will show you a preview of the replacement.`, `Draft ${job.context.jobId} blocked: a live article already uses slug ${slug}. Offer prepare_update for ${slug}.`);
+      return;
+    }
+  }
   const draft = job.cover ? generated : { ...generated, coverAlt: generatedCoverAlt(generated) };
   const cover = job.cover ? await readQueuedCover(job.cover, job.context.threadId) : await createGeneratedCover(draft);
   const article = prepareArticle(draft, { slug: job.target?.slug, originalRaw: job.target?.raw, operationId: job.context.jobId });
@@ -201,6 +260,7 @@ async function processJob(job: PublishingJob): Promise<void> {
   await postReviewPreview(thread, review, config.siteUrl);
   if (await conversations.cancelled(job.context.jobId)) { await store.save({ ...review, status: 'cancelled' }); return; }
   await conversations.select(job.context.threadId, review.id);
+  await conversations.note(job.context.threadId, `Preview ${review.id} shown: ${review.kind} of ${review.slug}${job.cover ? ' with the uploaded image' : ' with generated artwork'}. Awaiting explicit confirmation.`);
 }
 
 export async function processPublishingJob(payload: unknown, metadata: MessageMetadata): Promise<void> {
@@ -238,5 +298,7 @@ export async function processPublishingJob(payload: unknown, metadata: MessageMe
     await getPublishingChat().thread(parsed.data.context.threadId)
       .post(review?.status === 'committed' ? `The change was committed, but I could not finish checking the deployment. Recovery history: ${review.commitUrl}` : `This request stopped without completing: ${failure}`)
       .catch((postError) => console.error('Could not report publisher failure', postError));
+    await conversations.note(parsed.data.context.threadId, `Request ${parsed.data.context.jobId} (${parsed.data.stage}) failed: ${failure}`)
+      .catch((noteError) => console.error('Could not record publisher failure', noteError));
   }
 }

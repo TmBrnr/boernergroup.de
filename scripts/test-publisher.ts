@@ -9,7 +9,7 @@ import { decideStoredReview, reviewStore, type Review } from '../src/lib/publish
 import { createGeneratedCover, generatedCoverAlt, prepareArticle, type ArticleDraft } from '../src/lib/publishing/article';
 import { parseFrontmatter, stringifyFrontmatter } from '../src/lib/frontmatter';
 import { isChangeLive } from '../src/lib/publishing/deployment';
-import { deleteArticle, publishArticle } from '../src/lib/publishing/github';
+import { deleteArticle, isArticleSlugTaken, publishArticle } from '../src/lib/publishing/github';
 import type { PublishingConfig } from '../src/lib/publishing/config';
 
 const SITE = 'https://boernergroup.de';
@@ -265,4 +265,19 @@ test('lost queue acknowledgement cannot overwrite successful worker progress', a
   });
   assert.equal((await store.get(ID))?.status, 'completed');
   assert.equal((await store.get(ID))?.dispatched, true);
+});
+test('a new article is blocked at preview time when its slug is already live', async () => {
+  const realFetch = globalThis.fetch;
+  const requested: string[] = [];
+  for (const [path, taken] of [['content/articles', true], ['public/media/articles', true], ['nothing', false]] as const) {
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      requested.push(url);
+      assert.ok(!init?.method, 'the slug check never mutates the repository');
+      return url.includes(`/contents/${path}/`) ? Response.json(contentFile('live-sha')) : Response.json({ message: 'Not found' }, { status: 404 });
+    };
+    try { assert.equal(await isArticleSlugTaken(SLUG, config), taken, path); }
+    finally { globalThis.fetch = realFetch; }
+  }
+  assert.ok(requested.some((url) => url.includes(`/contents/content/articles/${SLUG}.mdx?ref=main`)));
 });

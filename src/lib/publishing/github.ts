@@ -77,6 +77,16 @@ async function getContentFile(
   }
 }
 
+// A new article must not reuse a live slug. Checked when the preview is built,
+// so a clash is reported before anyone confirms instead of after.
+export async function isArticleSlugTaken(slug: string, config: PublishingConfig): Promise<boolean> {
+  const [article, cover] = await Promise.all([
+    getContentFile(config, `content/articles/${slug}.mdx`),
+    getContentFile(config, `public/media/articles/${slug}.jpg`),
+  ]);
+  return Boolean(article || cover);
+}
+
 async function findOperationCommit(
   config: PublishingConfig,
   operationId: string | undefined,

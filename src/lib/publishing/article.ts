@@ -12,10 +12,18 @@ export const articleDraftSchema = z.object({
   description: z.string().min(40).max(320),
   categories: z.array(z.string().min(2).max(40)).min(1).max(5),
   coverAlt: z.string().min(10).max(220),
-  body: z.string().min(500).max(30_000),
+  // Above MAX_MESSAGE_LENGTH so a full supplied article plus formatting fits.
+  body: z.string().min(500).max(60_000),
 });
 
 export type ArticleDraft = z.infer<typeof articleDraftSchema>;
+
+// The writer may decline instead of putting a message to the user in the body.
+export const draftOutputSchema = articleDraftSchema.extend({
+  blockingIssue: z.string().max(600).nullable(),
+});
+
+export type DraftOutput = { draft: ArticleDraft; blockingIssue: null } | { draft?: undefined; blockingIssue: string };
 
 export type PreparedCover = {
   bytes: Buffer;

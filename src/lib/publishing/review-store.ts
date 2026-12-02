@@ -28,6 +28,7 @@ export type Review = {
   dispatched?: boolean;
   commitUrl?: string;
   failure?: string;
+  deployHookRequested?: boolean;
 };
 
 export class ReviewBusyError extends Error {

@@ -15,6 +15,7 @@ import { isExplicitConfirmation } from './agent-contract';
 import type { AgentJob } from './agent-schema';
 import { postReviewPreview } from './review-card';
 import { getReviewStore } from './reviews';
+import { MAX_MESSAGE_LENGTH } from './draft-integrity';
 
 function getQueuedCover(message: Message): QueuedCover | undefined {
   return message.toJSON().attachments.find((candidate) => candidate.type === 'image' || candidate.mimeType?.startsWith('image/'));
@@ -99,6 +100,10 @@ export function getPublishingBot(): Chat {
         await thread.post(await cancelConversation(thread.id, message.author.userId));
         return;
       }
+      if (message.text.length > MAX_MESSAGE_LENGTH) {
+        await thread.post(`Your message is ${message.text.length.toLocaleString('en-US')} characters long. I can read up to ${MAX_MESSAGE_LENGTH.toLocaleString('en-US')} in one message, so I have not started anything. Please shorten the text and send it again.`);
+        return;
+      }
       const conversation = await (await getConversationStore()).get(thread.id);
       const active = conversation.activeReviewId ? await (await getReviewStore()).get(conversation.activeReviewId) : null;
       if (active && !conversation.busyJobId && isExplicitConfirmation(message.text, active.kind)) {
@@ -112,7 +117,7 @@ export function getPublishingBot(): Chat {
         await conversations.save(thread.id, { ...current, pendingTurnIds: [...new Set([...(current.pendingTurnIds ?? []), context.jobId])] });
       });
       try {
-        await enqueueJob({ stage: 'agent-start', context, text: message.text.slice(0, 16_000), cover: getQueuedCover(message), seenReviewId: !conversation.busyJobId && active?.status === 'pending' ? active.id : null, pollCount: 0 } as AgentJob);
+        await enqueueJob({ stage: 'agent-start', context, text: message.text, cover: getQueuedCover(message), seenReviewId: !conversation.busyJobId && active?.status === 'pending' ? active.id : null, pollCount: 0 } as AgentJob);
       } catch (error) {
         await conversations.cancelTask(context.jobId);
         await releaseAgentTurn(context);
