@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { StateAdapter } from 'chat';
 import { conversationStore } from '../src/lib/publishing/conversation-store';
-import { coverForOperation, editorMessage, singleWorkspaceAttachment, UPLOADED_IMAGE_TTL_MS } from '../src/lib/publishing/image-context';
+import { coverForNewDraft, coverForOperation, editorMessage, singleWorkspaceAttachment, UPLOADED_IMAGE_TTL_MS } from '../src/lib/publishing/image-context';
 import { agentArguments, agentTools } from '../src/lib/publishing/agent-contract';
 import { revisionJobSchema, type QueuedImage } from '../src/lib/publishing/agent-schema';
 
@@ -71,4 +71,15 @@ test('queued Slack downloads use the configured bot token without an OAuth insta
   assert.equal(queued.name, image.name);
   assert.equal(queued.url, image.url);
   assert.deepEqual(singleWorkspaceAttachment({ type: 'image' }).fetchMetadata, undefined);
+});
+
+test('a new draft keeps the image uploaded earlier in the thread', () => {
+  const earlier: QueuedImage = { type: 'image', name: 'header.jpg', url: 'https://files.slack.com/header.jpg' };
+  const now: QueuedImage = { type: 'image', name: 'new.jpg', url: 'https://files.slack.com/new.jpg' };
+  assert.equal(coverForNewDraft('uploaded', undefined, earlier), earlier);
+  assert.equal(coverForNewDraft(undefined, undefined, earlier), earlier);
+  assert.equal(coverForNewDraft('uploaded', now, earlier), now);
+  assert.equal(coverForNewDraft('generated', now, earlier), undefined);
+  assert.equal(coverForNewDraft(undefined, undefined, undefined), undefined);
+  assert.throws(() => coverForNewDraft('uploaded', undefined, undefined), /No uploaded image/);
 });

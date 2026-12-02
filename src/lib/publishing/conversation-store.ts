@@ -1,6 +1,7 @@
 import type { StateAdapter } from 'chat';
 import type { QueuedImage } from './agent-schema';
 import { UPLOADED_IMAGE_TTL_MS, type UploadedImage } from './image-context';
+import { MAX_MESSAGE_LENGTH, trimHistory } from './draft-integrity';
 
 const TTL = 7 * 24 * 60 * 60 * 1_000;
 export type Conversation = {
@@ -45,8 +46,23 @@ export function conversationStore(state: StateAdapter) {
     async append(threadId: string, message: { role: 'user' | 'assistant'; content: string }) {
       await this.locked(threadId, async () => {
         const conversation = await get(threadId);
-        await save(threadId, { ...conversation, history: [...conversation.history, { ...message, content: message.content.slice(0, 16_000) }].slice(-16) });
+        await save(threadId, { ...conversation, history: trimHistory([...conversation.history, { ...message, content: message.content.slice(0, MAX_MESSAGE_LENGTH) }]) });
       });
+    },
+    // Records what the publisher actually did, so later agent turns report
+    // real outcomes instead of guessing that work is still running.
+    // Best-effort: it always runs after a Slack post or state change, so a
+    // failure here must never trigger a queue retry that repeats that work.
+    async note(threadId: string, status: string) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await this.append(threadId, { role: 'assistant', content: `[Publisher status, recorded by the system] ${status}` });
+          return;
+        } catch (error) {
+          if (attempt === 2) console.warn('Could not record publisher status note', { threadId, error });
+          else await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+        }
+      }
     },
   };
 }

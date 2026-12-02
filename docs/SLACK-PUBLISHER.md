@@ -38,8 +38,31 @@ clarification. The current article's slug is
 available through `read_draft`, including after publication, so a cover change
 in its thread can prepare a live update without asking for the URL again.
 
+Article text the user supplies reaches the writer verbatim from Slack. The agent
+only names which message holds it (`supplied_text`: this message, the most recent
+long message earlier in the thread, or none) and never copies the text into its
+own brief. Messages longer than 40,000 characters are rejected with an
+explanation instead of being cut off.
+
+Before a preview is shown, the publisher checks that:
+
+- the writer did not decline. If the text is missing or unclear, the writer
+  returns a question, which is posted instead of a preview;
+- the draft keeps the supplied text: at least 60% of its length and most of its
+  vocabulary. This catches summaries and replies written into the article body.
+  It applies only when the text is to be published as written
+  (`preserve_wording`), not when the user asked to translate, shorten or rewrite
+  it;
+- a new article does not reuse the URL of a live article. The bot then offers to
+  update the existing article instead of failing after confirmation.
+
+After each step, the system records a status note in the thread history (preview
+shown, blocked, failed, committed, live or not live). The agent bases its status
+claims on these notes and on `read_draft`, not on guesses.
+
 The editor receives explicit metadata indicating whether an image is attached
-or available from an earlier mention in that thread. The most recent upload is
+or available from an earlier mention in that thread. A new draft uses that
+image unless the agent explicitly chooses generated artwork. The most recent upload is
 remembered for 24 hours, scoped to its thread and uploader. Private Slack file
 URLs are kept out of model inputs; the image worker downloads the actual pixels
 with the existing authenticated Slack adapter. An uploaded cover is used directly
@@ -112,6 +135,10 @@ Required configuration is listed in `.env.example`:
 - `GITHUB_TOKEN`, `GITHUB_REPOSITORY`, `GITHUB_DEFAULT_BRANCH`
 - `SLACK_PUBLISHER_USER_IDS` (comma-separated Slack member IDs)
 - `NEXT_PUBLIC_SITE_URL` and optional `PUBLISHER_BOT_NAME`
+- optional `VERCEL_DEPLOY_HOOK_URL`: a Vercel deploy hook for the production
+  branch. If a confirmed change is not live after 3 minutes, the bot requests one
+  rebuild through it. This covers a missed Git webhook, as in the November 2026
+  incident.
 
 An empty publisher list denies every command and confirmation. The bot is usable
 in any channel where it is installed. It listens only to `app_mention`, without
@@ -153,6 +180,7 @@ through its deployment environment. Each function stays within its configured
 ```bash
 npm run test:publisher-images  # focused uploaded-image and generated-cover checks
 npm run test:publisher-agent   # focused conversational editor and approval checks
+npm run test:publisher-research # optional research and draft tool checks
 npm run test:publisher         # offline regression tests; no external writes
 npm run typecheck
 npm run lint
@@ -195,3 +223,23 @@ The fix removes the three accidental articles and their dedicated covers:
 
 The valid Frankfurt AI-sovereignty article is preserved. The initial 404 was a
 deployment delay; that article was live when investigated.
+
+## Incident resolution: 9 November 2026
+
+Tobi asked the bot to format a supplied article with an attached header image.
+
+- The agent passed the writer its own summary of the request, which contained
+  only the title and the last line. The writer replied that the body was missing,
+  and that reply was stored, previewed and confirmed as the article body
+  (commit `4d0832b`).
+- Vercel created no deployment for that commit, so the bot's live check timed out
+  after 9 minutes. Earlier and identical bot commits had deployed normally, so the
+  Git webhook most likely never reached Vercel. The Hobby plan keeps runtime logs
+  for one hour, so the exact cause could not be recovered.
+- Every retry built a new-article preview for the slug the first commit already
+  used. The clash only surfaced after confirmation.
+- Retries without a new attachment used generated artwork instead of the uploaded
+  header image.
+
+The fixes above address each cause. The article file was replaced by hand with
+the author's text, as in the preview he confirmed, and his uploaded image.

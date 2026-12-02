@@ -6,6 +6,7 @@ import { pollAgentResponse, startCoverImage, startCoverCaption, parseCoverCaptio
 import type { RevisionJob } from './agent-schema';
 import { getPublishingChat } from './chat';
 import { getPublishingConfig } from './config';
+import { isArticleSlugTaken } from './github';
 import { readQueuedCover } from './jobs';
 import { startDraftArticle, pollDraftArticle, startResearchTopic, pollResearchTopic, type ResearchResult } from './openai';
 import { MAX_RESEARCH_POLL_COUNT, normalizeResearchContext } from './research-result';
@@ -37,6 +38,10 @@ export async function processRevision(job: RevisionJob) {
   const finish = async (result: Revision) => {
     if (await conversations.cancelled(job.context.jobId)) return;
     const article = prepareArticle(result.draft, { slug: base.kind === 'update' ? base.slug : undefined, originalRaw: base.originalRaw, operationId: job.context.jobId });
+    if (base.kind === 'create' && await isArticleSlugTaken(article.slug, config)) {
+      await stopRevision(job, `An article already exists at ${config.siteUrl}/newsroom/${article.slug}, so this new article cannot use that title. Ask me to update the existing article instead, or choose a different title.`, `Revision ${job.context.jobId} blocked: a live article already uses slug ${article.slug}. The previous preview ${base.id} is still current.`);
+      return;
+    }
     await serialize(result.draft.body, { mdxOptions: { remarkPlugins: [remarkGfm] } });
     let ready = false;
     await reviews.locked(base.id, async () => {
@@ -47,7 +52,10 @@ export async function processRevision(job: RevisionJob) {
       await reviews.save({ ...base, status: 'superseded' });
       ready = true;
     });
-    if (ready) await conversations.select(base.threadId, job.context.jobId);
+    if (ready) {
+      await conversations.select(base.threadId, job.context.jobId);
+      await conversations.note(base.threadId, `Preview ${job.context.jobId} shown: revised ${base.kind} of ${article.slug}, replacing preview ${base.id}. Awaiting explicit confirmation.`);
+    }
   };
   if (job.stage === 'revision-start') {
     revision = revision ?? { instructions: job.instructions, research: { brief: 'Preserve the existing factual claims and citations. Only make the requested changes.', sources: base.sources }, draft: base.draft };
@@ -91,9 +99,13 @@ export async function processRevision(job: RevisionJob) {
     await startText(revision); return;
   }
   if (job.stage === 'revision-text-poll') {
-    const draft = await pollDraftArticle(job.responseId, config);
-    if (!draft) { await retry(); return; }
-    await finish({ ...revision, draft: { ...draft, coverAlt: base.draft.coverAlt } }); return;
+    const output = await pollDraftArticle(job.responseId, config);
+    if (!output) { await retry(); return; }
+    if (output.blockingIssue !== null) {
+      await stopRevision(job, `I have not changed the draft. ${output.blockingIssue}`, `Revision ${job.context.jobId} stopped; the previous preview ${base.id} is still current. The writer asked: ${output.blockingIssue}`);
+      return;
+    }
+    await finish({ ...revision, draft: { ...output.draft, coverAlt: base.draft.coverAlt } }); return;
   }
   const response = await pollAgentResponse(job.responseId, config);
   if (!response) { await retry(); return; }
@@ -107,6 +119,13 @@ export async function processRevision(job: RevisionJob) {
     await next('revision-caption-poll', caption.id); return;
   }
   await finish({ ...revision, draft: { ...base.draft, coverAlt: parseCoverCaption(response) } });
+}
+
+// Ends a revision without a new preview and keeps the previous preview usable.
+async function stopRevision(job: RevisionJob, message: string, status: string) {
+  await failRevision(job);
+  await getPublishingChat().thread(job.context.threadId).post(message);
+  await (await getConversationStore()).note(job.context.threadId, status);
 }
 
 export async function failRevision(job: RevisionJob) {

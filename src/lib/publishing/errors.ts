@@ -39,6 +39,12 @@ export function friendlyError(error: unknown): string {
     /^No published article /,
     /^Use `delete /,
     /^OpenAI did not /,
+    /^The editor needs /,
+    /^No earlier article text /,
+    /^No uploaded image /,
+    /^The draft kept only /,
+    /^The draft no longer /,
+    /^Your message is /,
   ];
   if (safeMessages.some((pattern) => pattern.test(error.message))) return error.message.slice(0, 500);
   return 'An unexpected service error stopped the operation. An administrator can check the server logs.';

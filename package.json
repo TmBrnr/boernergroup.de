@@ -17,7 +17,8 @@
     "serve": "node scripts/serve.mjs",
     "test:publisher": "node --conditions=react-server --import tsx --test scripts/test-publisher.ts",
     "test:publisher-agent": "node --conditions=react-server --import tsx --test scripts/test-publisher-agent.ts",
-    "test:publisher-images": "node --conditions=react-server --import tsx --test scripts/test-publisher-images.ts"
+    "test:publisher-images": "node --conditions=react-server --import tsx --test scripts/test-publisher-images.ts",
+    "test:publisher-research": "node --conditions=react-server --import tsx --test scripts/test-publisher-research.ts"
   },
   "dependencies": {
     "@chat-adapter/slack": "^4.41.0",

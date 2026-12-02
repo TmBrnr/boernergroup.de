@@ -41,7 +41,7 @@ test('new draft tools allow research to be skipped and accept previous queued ar
   assert.equal(agentArguments.create_draft.parse({ brief, research: false }).research, false);
   assert.equal(agentArguments.create_draft.parse({ brief }).brief, brief);
   const tool = agentTools.find((tool) => tool.name === 'create_draft')!;
-  assert.deepEqual(tool.parameters?.required, ['brief', 'research']);
+  assert.deepEqual(tool.parameters?.required, ['brief', 'research', 'supplied_text', 'preserve_wording', 'cover']);
 });
 
 const config = { openAiApiKey: 'test-key-not-real', openAiModel: 'test-model', openAiReasoningEffort: 'low' as const };

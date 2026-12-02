@@ -22,6 +22,15 @@ export function coverForOperation(mode: 'keep' | 'generate' | 'edit' | 'upload' 
   return cover;
 }
 
+// A new draft uses the image attached now or earlier in the thread, unless
+// the agent explicitly chose generated artwork.
+export function coverForNewDraft(choice: 'uploaded' | 'generated' | undefined, currentCover?: QueuedImage, recentCover?: QueuedImage): QueuedImage | undefined {
+  if (choice === 'generated') return undefined;
+  const cover = currentCover ?? recentCover;
+  if (choice === 'uploaded' && !cover) throw new Error('No uploaded image is available in this thread. Attach the image and mention me to use it.');
+  return cover;
+}
+
 // This bot uses one configured workspace token, not an OAuth installation store.
 // Keep the private download URL while letting the Slack adapter use that token.
 export function singleWorkspaceAttachment(cover: QueuedImage): QueuedImage {
