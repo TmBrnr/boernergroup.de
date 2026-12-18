@@ -1,0 +1,54 @@
+---
+title: AI Has to Work Where People Work
+description: A reflection on designing AI products for real working conditions, including poor connectivity, unavailable cloud services and the need to keep essential work going.
+date: 2026-12-18
+publisherOperation: 93516fe6eb8d8692f3a32a1f3bb6a0fc
+categories:
+  - Artificial Intelligence
+  - Emergency Services
+  - Product Design
+  - Technological Sovereignty
+cover: /media/articles/ai-has-to-work-where-people-work.jpg
+coverAlt: A rugged tablet displaying a map rests on a table outdoors, with mountainous terrain and equipment visible around it.
+draft: false
+---
+
+An AI product for emergency services has to cope with poor reception inside a building, an overloaded mobile network or an unavailable cloud service. Those conditions belong in the product requirements from the beginning.
+
+A demonstration rarely tells us much about this. The connection works, the data is available and someone from the development team is there to help. That is a reasonable way to introduce a product. Before buying it, I would want to see it working with some of those advantages removed.
+
+We spend a lot of time discussing where European AI is hosted and who controls the models. I care about those things. I also care about whether the people using the software can continue their work when they cannot reach the infrastructure behind it.
+
+## Design for the interruption
+
+Consider a team using an application to collect information during an incident. Reports arrive, people add notes and an AI feature helps them search the material. Some of that work depends on a connection. Some of it should be possible with information already on the device.
+
+When the connection drops, the application should preserve that distinction. Previously downloaded information remains accessible, with its age clearly visible. New notes are saved locally. Features that require fresh data or a remote model become unavailable, and the interface makes that clear.
+
+The team can then judge whether the remaining functionality is sufficient for the task. They should not have to work out whether a frozen screen is showing an old result or whether their last entry has disappeared.
+
+This is the kind of behaviour I would expect a product team to define before choosing its AI architecture. It may require a small model on the device. It may be better served by local search and a well-designed data store. The right choice depends on the work that needs to continue.
+
+## Be precise about what works
+
+I would be cautious about buying a product described simply as “offline-capable”. That could mean almost anything, from opening a previously downloaded document to completing an entire workflow.
+
+The useful explanation is more specific. It describes which information is stored locally, which functions remain available and what happens when the connection returns. It also makes clear when the available data is too old to support a decision.
+
+There are real costs involved. Local processing uses battery power and needs suitable hardware. Keeping sensitive information on a device creates responsibilities if that device is lost. Software and models still need updates. Changes made by several people while disconnected may conflict when they reconnect.
+
+Those are engineering and product decisions that deserve time and money. They also affect purchasing. A customer needs to understand the limits before relying on the system.
+
+## Build around the people using it
+
+For European technology companies, this is worthwhile work. It demands close contact with users and a detailed understanding of their day. A product team needs to know which information can wait, which actions must be recorded immediately and where a delay would prevent someone from doing their job.
+
+That understanding is difficult to acquire from a requirements document alone. Watching a team use an early version can reveal dependencies that were never mentioned in a meeting. An apparently minor feature may be essential to the person responsible for handing over to the next shift.
+
+I would include a disconnected session in the trial. Let people carry out an ordinary task, interrupt the connection and observe what happens. Then reconnect the system and check that their work is intact and consistent.
+
+Any confusion during that exercise gives the development team something concrete to fix. It also gives the customer a more honest view of what they are buying.
+
+This is part of what technological sovereignty means to me. An organisation needs enough control over its tools to keep doing essential work when conditions deteriorate. Local processing can contribute to that. So can sensible data storage, clear interfaces and a dependable way to recover after an interruption.
+
+I would want all of that demonstrated before putting the software into service.
