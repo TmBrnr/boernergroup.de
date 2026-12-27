@@ -1,35 +1,10 @@
 // Longest Slack message the publisher accepts. Longer text is rejected with a
 // clear message instead of being cut off silently.
 export const MAX_MESSAGE_LENGTH = 40_000;
-// An earlier message only counts as supplied article text when it is this long.
-const MIN_SUPPLIED_TEXT_LENGTH = 400;
 // The fidelity check only applies to substantial supplied text.
 const MIN_WORDS_FOR_FIDELITY = 300;
 const MIN_LENGTH_RATIO = 0.6;
 const MIN_VOCABULARY_COVERAGE = 0.6;
-
-export type SuppliedTextChoice = 'this_message' | 'earlier_in_thread' | 'none';
-
-// Article text reaches the writer verbatim from Slack, never as the agent's
-// paraphrase. The agent only chooses which message holds it.
-export function resolveSuppliedText(
-  choice: SuppliedTextChoice | undefined,
-  currentText: string,
-  history: { role: 'user' | 'assistant'; content: string }[],
-): string | undefined {
-  if (!choice || choice === 'none') return undefined;
-  if (choice === 'this_message') {
-    const text = cleanSuppliedText(currentText);
-    return text || undefined;
-  }
-  for (let index = history.length - 1; index >= 0; index--) {
-    const entry = history[index];
-    if (entry.role !== 'user') continue;
-    const text = cleanSuppliedText(entry.content);
-    if (text.length >= MIN_SUPPLIED_TEXT_LENGTH) return text;
-  }
-  throw new Error('No earlier article text is available in this thread. Paste the full text again and mention me.');
-}
 
 // Keeps the author's text intact: removes only leading bot mentions and the
 // attachment metadata, and turns Slack links into Markdown links with labels.

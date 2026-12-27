@@ -21,7 +21,9 @@ export function getPublishingChat(): Chat {
       }),
     },
     state: createRedisState({ url: config.redisUrl, keyPrefix: 'boerner-publisher' }),
-    concurrency: 'drop',
+    // Every message counts: a second part sent right after the first must not be
+    // discarded. Turns are put in order by the conversation store.
+    concurrency: 'concurrent',
     dedupeTtlMs: 30 * 60 * 1_000,
     logger: 'info',
   });

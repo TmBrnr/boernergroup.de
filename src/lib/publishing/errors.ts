@@ -1,5 +1,10 @@
+import { AiGaveUpError, isRetryableAiFailure, giveUp } from './ai-retry';
+
 export function friendlyError(error: unknown): string {
   if (!(error instanceof Error)) return 'An unexpected error stopped the operation.';
+  if (error instanceof AiGaveUpError) return error.message;
+  // Provider messages and request IDs belong in the logs, not in Slack.
+  if (isRetryableAiFailure(error) || error.message.startsWith('OpenAI did not ')) return giveUp(error).message;
   if (error.message.includes('Missing required environment variable')) {
     return 'The publisher is not fully configured yet. Ask an administrator to check its environment variables.';
   }
@@ -18,10 +23,10 @@ export function friendlyError(error: unknown): string {
     /^Attach an image /,
     /^Cannot preserve the existing cover /,
     /^Wait for the current /,
-    /^The draft changed /,
+    /^The draft changed[ .]/,
     /^This conversation turn /,
     /^No sources were found /,
-    /^Revision state expired /,
+    /^Revision state expired[ .]/,
     /^The revision did not /,
     /^The editor reached /,
     /^The previous conversation turn /,
@@ -38,9 +43,10 @@ export function friendlyError(error: unknown): string {
     /^An article or cover /,
     /^No published article /,
     /^Use `delete /,
-    /^OpenAI did not /,
     /^The editor needs /,
-    /^No earlier article text /,
+    /^No saved text /,
+    /^There is no earlier version /,
+    /^The document /,
     /^No uploaded image /,
     /^The draft kept only /,
     /^The draft no longer /,
