@@ -1,24 +1,27 @@
 import 'server-only';
 
 import { type MessageMetadata } from '@vercel/queue';
-import { Actions, Card, CardText, LinkButton, type Attachment } from 'chat';
+import { Actions, Card, CardText, LinkButton } from 'chat';
 import { z } from 'zod';
 import { serialize } from 'next-mdx-remote/serialize';
 import remarkGfm from 'remark-gfm';
 
-import { createGeneratedCover, generatedCoverAlt, prepareArticle, prepareCover, type PreparedCover } from './article';
-import { singleWorkspaceAttachment } from './image-context';
+import { createGeneratedCover, generatedCoverAlt, prepareArticle, prepareCover, type DraftOutput, type PreparedCover } from './article';
+import { AiGaveUpError, pollWithRestart, stallLimit } from './ai-retry';
+import { MAX_SOURCE_LENGTH } from './documents';
+import { downloadAttachment } from './downloads';
+import { showReply } from './replies';
 import { getPublishingChat } from './chat';
 import { MAX_BRIEF_LENGTH } from './commands';
 import { canManageArticles, getPublishingConfig } from './config';
 import { isChangeLive } from './deployment';
 import { friendlyError } from './errors';
 import { deleteArticle, isArticleSlugTaken, publishArticle, readPublishedArticle } from './github';
-import { checkDraftFidelity, MAX_MESSAGE_LENGTH } from './draft-integrity';
+import { checkDraftFidelity } from './draft-integrity';
 import { slugify } from '@/lib/utils';
 import { MAX_RESEARCH_POLL_COUNT, normalizeResearchContext, type ResearchResult } from './research-result';
-import { pollDraftArticle, pollResearchTopic, startDraftArticle, startResearchTopic } from './openai';
-import { postReviewPreview } from './review-card';
+import { pollDraftArticle, pollDraftLayout, pollResearchTopic, startDraftArticle, startDraftLayout, startResearchTopic } from './openai';
+import { closeReviewCard, postReviewPreview } from './review-card';
 import { getReviewStore, restoreCover, storedCover, ReviewBusyError, type Review } from './reviews';
 
 import { enqueueJob } from './queue';
@@ -39,12 +42,12 @@ const attachmentSchema = z.object({
 });
 const researchSchema = z.preprocess(normalizeResearchContext, z.object({ brief: z.string(), sources: z.array(z.string()) }));
 const targetSchema = z.object({ slug: slugSchema, sha: z.string(), raw: z.string() });
-const draftingFields = { context: contextSchema, request: z.string().min(1).max(MAX_BRIEF_LENGTH), suppliedText: z.string().max(MAX_MESSAGE_LENGTH).optional(), preserveWording: z.boolean().optional(), cover: attachmentSchema.optional(), slug: slugSchema.optional() };
+const draftingFields = { context: contextSchema, request: z.string().min(1).max(MAX_BRIEF_LENGTH), suppliedText: z.string().max(MAX_SOURCE_LENGTH).optional(), preserveWording: z.boolean().optional(), cover: attachmentSchema.optional(), slug: slugSchema.optional() };
 const pollingFields = { ...draftingFields, target: targetSchema.optional(), responseId: z.string().min(1), pollCount: z.number().int().nonnegative() };
 const publishingJobSchema = z.discriminatedUnion('stage', [
   z.object({ stage: z.literal('publish-start'), ...draftingFields, research: z.boolean().default(true) }),
   z.object({ stage: z.literal('research-poll'), ...pollingFields }),
-  z.object({ stage: z.literal('draft-poll'), ...pollingFields, research: researchSchema }),
+  z.object({ stage: z.literal('draft-poll'), ...pollingFields, research: researchSchema, attempt: z.number().int().nonnegative().optional(), layout: z.boolean().optional() }),
   z.object({ stage: z.literal('delete-preview'), context: contextSchema, slug: slugSchema }),
   z.object({ stage: z.literal('approved-apply'), context: contextSchema }),
   z.object({ stage: z.literal('deployment-poll'), context: contextSchema, pollCount: z.number().int().nonnegative() }),
@@ -67,15 +70,7 @@ export async function enqueueApprovedJob(review: Review) {
 }
 
 export async function readQueuedCover(cover: QueuedCover, threadId: string): Promise<PreparedCover> {
-  const thread = getPublishingChat().thread(threadId);
-  const queued = singleWorkspaceAttachment(cover);
-  const attachment = (thread.adapter.rehydrateAttachment?.(queued as Attachment) ?? queued) as Attachment;
-  let bytes: Buffer;
-  if (attachment.fetchData) bytes = Buffer.from(await attachment.fetchData());
-  else if (Buffer.isBuffer(attachment.data)) bytes = attachment.data;
-  else if (attachment.data instanceof Blob) bytes = Buffer.from(await attachment.data.arrayBuffer());
-  else throw new Error('Slack did not make the attached image available to download.');
-  return prepareCover(bytes, attachment.size);
+  return prepareCover(await downloadAttachment(cover, threadId), cover.size);
 }
 
 // Stops a draft without a preview: tells the user why, frees the thread and
@@ -132,7 +127,7 @@ async function processJob(job: PublishingJob): Promise<void> {
       }
       await store.save({ ...review, status: 'committed', commitUrl });
       await enqueue({ stage: 'deployment-poll', context: job.context, pollCount: 0 }, POLL_DELAY_SECONDS);
-      await thread.post(`Confirmed change committed. The website is deploying; the live change is not verified yet. Recovery history: ${commitUrl}`);
+      await closeReviewCard(thread, review, 'Approved. The website is being updated.');
       await (await getConversationStore()).note(job.context.threadId, `Preview ${review.id} (${review.kind} ${review.slug}) committed to the repository: ${commitUrl}. Live check pending.`);
     });
     return;
@@ -162,12 +157,13 @@ async function processJob(job: PublishingJob): Promise<void> {
         }
         return;
       }
+      await closeReviewCard(thread, review, review.kind === 'delete' ? 'Deleted' : 'Published');
       await thread.post(Card({
         title: review.title,
-        subtitle: review.kind === 'delete' ? 'Deletion verified on the live website' : review.kind === 'update' ? 'Update verified on the live website' : 'Publication verified on the live website',
-        children: [CardText(review.description), Actions([
+        subtitle: review.kind === 'delete' ? 'Deleted from the website' : review.kind === 'update' ? 'The update is live' : 'The article is live',
+        children: [CardText(review.change?.summary || review.description), Actions([
           LinkButton({ url: `${config.siteUrl}/newsroom${review.kind === 'delete' ? '' : `/${review.slug}`}`, label: review.kind === 'delete' ? 'Open newsroom' : 'Open article', style: 'primary' }),
-          LinkButton({ url: review.commitUrl!, label: 'View recovery history' }),
+          LinkButton({ url: review.commitUrl!, label: 'Version history' }),
         ])],
       }));
       await store.save({ ...review, status: 'completed', failure: undefined });
@@ -180,7 +176,7 @@ async function processJob(job: PublishingJob): Promise<void> {
   if (await conversations.cancelled(job.context.jobId)) return;
   const existingReview = await store.get(job.context.jobId);
   if (existingReview) {
-    if (existingReview.status === 'pending') { await postReviewPreview(thread, existingReview, config.siteUrl); await conversations.select(job.context.threadId, existingReview.id); }
+    if (existingReview.status === 'pending') { if (!existingReview.messageId) await postReviewPreview(thread, existingReview, config.siteUrl, store.save); await conversations.select(job.context.threadId, existingReview.id); }
     return;
   }
   if (job.stage === 'delete-preview') {
@@ -192,22 +188,23 @@ async function processJob(job: PublishingJob): Promise<void> {
       draft: { title: String(existing.data.title ?? job.slug), description: String(existing.data.description ?? ''), categories: Array.isArray(existing.data.categories) ? existing.data.categories.map(String) : [], coverAlt: String(existing.data.coverAlt ?? ''), body: existing.content },
       existingCover: typeof existing.data.cover === 'string' && /^\/media\/[a-z0-9/.-]+$/i.test(existing.data.cover) ? existing.data.cover : undefined,
     });
-    if (await conversations.cancelled(job.context.jobId)) { await store.save({ ...review, status: 'cancelled' }); return; }
-    await postReviewPreview(thread, review, config.siteUrl);
-    if (await conversations.cancelled(job.context.jobId)) { await store.save({ ...review, status: 'cancelled' }); return; }
+    if (await conversations.cancelled(job.context.jobId)) { await store.save({ ...((await store.get(review.id)) ?? review), status: 'cancelled' }); return; }
+    await postReviewPreview(thread, review, config.siteUrl, store.save);
+    if (await conversations.cancelled(job.context.jobId)) { await store.save({ ...((await store.get(review.id)) ?? review), status: 'cancelled' }); return; }
     await conversations.select(job.context.threadId, review.id);
     await conversations.note(job.context.threadId, `Preview ${review.id} shown: deletion of live article ${job.slug}.`);
     return;
   }
 
-  const prepareDraft = async (research: ResearchResult, target?: z.infer<typeof targetSchema>) => {
-    await thread.post(research.sources.length
-      ? `Research context ready with ${research.sources.length} source${research.sources.length === 1 ? '' : 's'}. Preparing the draft for your review.`
-      : 'Preparing the draft from your supplied content. No additional research sources are available.');
+  const prepareDraft = async (research: ResearchResult, target?: z.infer<typeof targetSchema>, attempt = 0) => {
     const preparedCover = job.cover ? await readQueuedCover(job.cover, job.context.threadId) : undefined;
     const request = target ? `${job.request}\n\nRevise this existing article, preserving content unaffected by the requested changes:\n${target.raw}` : job.request;
-    const response = await startDraftArticle({ request, suppliedText: job.suppliedText, preserveWording: job.preserveWording, research, coverDataUrl: preparedCover?.dataUrl, config, idempotencyKey: job.context.jobId });
-    await enqueue({ stage: 'draft-poll', context: job.context, request: job.request, suppliedText: job.suppliedText, preserveWording: job.preserveWording, cover: job.cover, slug: job.slug, target, research, responseId: response.id, pollCount: 0 });
+    const idempotencyKey = attempt ? `${job.context.jobId}:retry-${attempt}` : job.context.jobId;
+    const layout = Boolean(job.preserveWording && job.suppliedText && !target);
+    const response = layout
+      ? await startDraftLayout({ request, suppliedText: job.suppliedText!, research, coverDataUrl: preparedCover?.dataUrl, config, idempotencyKey })
+      : await startDraftArticle({ request, suppliedText: job.suppliedText, preserveWording: job.preserveWording, research, coverDataUrl: preparedCover?.dataUrl, config, idempotencyKey });
+    await enqueue({ stage: 'draft-poll', context: job.context, request: job.request, suppliedText: job.suppliedText, preserveWording: job.preserveWording, cover: job.cover, slug: job.slug, target, research, responseId: response.id, pollCount: 0, attempt, layout }, POLL_DELAY_SECONDS);
   };
   if (job.stage === 'publish-start') {
     const existing = job.slug ? await readPublishedArticle(job.slug, config) : undefined;
@@ -226,16 +223,25 @@ async function processJob(job: PublishingJob): Promise<void> {
     await prepareDraft(research, job.target);
     return;
   }
-  if (job.pollCount >= MAX_POLL_COUNT) throw new Error('OpenAI did not finish the background response before the preview deadline.');
-  const output = await pollDraftArticle(job.responseId, config);
-  if (!output) { await enqueue({ ...job, pollCount: job.pollCount + 1 }, POLL_DELAY_SECONDS); return; }
+  const output = await pollWithRestart({
+    attempt: job.attempt ?? 0, pollCount: job.pollCount,
+    // Without a layout the model writes the whole article itself.
+    stalledAfter: job.layout ? undefined : stallLimit(40_000 + (job.suppliedText?.length ?? 0)),
+    poll: async (): Promise<(DraftOutput & { unusedWords?: number }) | null> => job.layout && job.suppliedText ? pollDraftLayout(job.responseId, job.suppliedText, config) : pollDraftArticle(job.responseId, config),
+    wait: () => enqueue({ ...job, pollCount: job.pollCount + 1 }, POLL_DELAY_SECONDS),
+    start: async (attempt) => {
+      await prepareDraft(job.research, job.target, attempt);
+      await showReply(thread, job.context.jobId, 'This needs a second attempt, so it takes a little longer. Your text is saved.', { onlyReplace: true });
+    },
+  });
+  if (!output) return;
   if (output.blockingIssue !== null) {
-    await abandonDraft(job.context, `I have not prepared a preview. ${output.blockingIssue}`, `Draft ${job.context.jobId} stopped without a preview. The writer asked: ${output.blockingIssue}`);
+    await abandonDraft(job.context, output.blockingIssue, `Draft ${job.context.jobId} stopped without a preview. The writer asked: ${output.blockingIssue}`);
     return;
   }
   const generated = output.draft;
   // Only text meant to be published as written is held to the fidelity check.
-  const fidelity = checkDraftFidelity(job.preserveWording ? job.suppliedText : undefined, generated.body);
+  const fidelity = checkDraftFidelity(job.preserveWording && !job.layout ? job.suppliedText : undefined, generated.body);
   if (!fidelity.ok) {
     await abandonDraft(job.context, `I have not prepared a preview because the draft did not keep your text. ${fidelity.reason} Please ask me again; nothing was published.`, `Draft ${job.context.jobId} was rejected by the fidelity check: ${fidelity.reason}`);
     return;
@@ -254,11 +260,11 @@ async function processJob(job: PublishingJob): Promise<void> {
   const review = await store.create({
     id: job.context.jobId, threadId: job.context.threadId, requestedBy: job.context.requestedBy,
     kind: job.target ? 'update' : 'create', slug: article.slug, title: draft.title, description: draft.description,
-    originalSha: job.target?.sha, originalRaw: job.target?.raw, draft, article, coverBase64: storedCover(cover), sources: job.research.sources,
+    originalSha: job.target?.sha, originalRaw: job.target?.raw, draft, article, coverBase64: storedCover(cover), sources: job.research.sources, unusedWords: output.unusedWords,
   });
-  if (await conversations.cancelled(job.context.jobId)) { await store.save({ ...review, status: 'cancelled' }); return; }
-  await postReviewPreview(thread, review, config.siteUrl);
-  if (await conversations.cancelled(job.context.jobId)) { await store.save({ ...review, status: 'cancelled' }); return; }
+  if (await conversations.cancelled(job.context.jobId)) { await store.save({ ...((await store.get(review.id)) ?? review), status: 'cancelled' }); return; }
+  await postReviewPreview(thread, review, config.siteUrl, store.save);
+  if (await conversations.cancelled(job.context.jobId)) { await store.save({ ...((await store.get(review.id)) ?? review), status: 'cancelled' }); return; }
   await conversations.select(job.context.threadId, review.id);
   await conversations.note(job.context.threadId, `Preview ${review.id} shown: ${review.kind} of ${review.slug}${job.cover ? ' with the uploaded image' : ' with generated artwork'}. Awaiting explicit confirmation.`);
 }
@@ -282,7 +288,7 @@ export async function processPublishingJob(payload: unknown, metadata: MessageMe
     console.info('Publishing queue stage finished', { jobId: parsed.data.context.jobId, stage: parsed.data.stage });
   } catch (error) {
     console.error('Publishing queue job failed', { jobId: parsed.data.context.jobId, stage: parsed.data.stage, responseId: 'responseId' in parsed.data ? parsed.data.responseId : undefined, deliveryCount: metadata.deliveryCount, error });
-    if (error instanceof ReviewBusyError || metadata.deliveryCount < 3) throw error;
+    if (error instanceof ReviewBusyError || (metadata.deliveryCount < 3 && !(error instanceof AiGaveUpError))) throw error;
     const revision = revisionJobSchema.safeParse(parsed.data);
     if (revision.success) await failRevision(revision.data);
     if (agentJobSchema.safeParse(parsed.data).success) await releaseAgentTurn(parsed.data.context);
@@ -295,8 +301,11 @@ export async function processPublishingJob(payload: unknown, metadata: MessageMe
     const review = await store.get(parsed.data.context.jobId);
     const failure = friendlyError(error);
     if (review && (review.status === 'pending' || review.status === 'approved')) await store.save({ ...review, status: 'failed', failure });
-    await getPublishingChat().thread(parsed.data.context.threadId)
-      .post(review?.status === 'committed' ? `The change was committed, but I could not finish checking the deployment. Recovery history: ${review.commitUrl}` : `This request stopped without completing: ${failure}`)
+    const failedThread = getPublishingChat().thread(parsed.data.context.threadId);
+    const report = review?.status === 'committed' ? `The change was saved, but I could not check whether it is live. Version history: ${review.commitUrl}` : failure;
+    // A failed conversation turn answers in place. A background job posts a new
+    // message, because the user is waiting for its result.
+    await (agentJobSchema.safeParse(parsed.data).success ? showReply(failedThread, parsed.data.context.jobId, report) : failedThread.post(report))
       .catch((postError) => console.error('Could not report publisher failure', postError));
     await conversations.note(parsed.data.context.threadId, `Request ${parsed.data.context.jobId} (${parsed.data.stage}) failed: ${failure}`)
       .catch((noteError) => console.error('Could not record publisher failure', noteError));

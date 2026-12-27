@@ -1,6 +1,6 @@
 import 'server-only';
 
-import { type Chat, type Message } from 'chat';
+import { type Chat } from 'chat';
 import { createHash } from 'node:crypto';
 
 import { getPublishingChat } from './chat';
@@ -16,15 +16,20 @@ import type { AgentJob } from './agent-schema';
 import { postReviewPreview } from './review-card';
 import { getReviewStore } from './reviews';
 import { MAX_MESSAGE_LENGTH } from './draft-integrity';
+import { isImage } from './documents';
 
-function getQueuedCover(message: Message): QueuedCover | undefined {
-  return message.toJSON().attachments.find((candidate) => candidate.type === 'image' || candidate.mimeType?.startsWith('image/'));
+// The first picture can become the cover. Every other file is read as a document
+// in the queue, which also explains files it cannot read.
+function sortAttachments(attachments: QueuedCover[]): { cover?: QueuedCover; documents: QueuedCover[] } {
+  return { cover: attachments.find(isImage), documents: attachments.filter((file) => !isImage(file)).slice(0, 10) };
 }
 
 const HELP = [
-  'Mention me and write normally. I can turn your text or an idea into a draft, revise wording, use an attached image, generate a cover from your description, or prepare an update or deletion for a live article.',
-  'I will show the full preview here. After reviewing it, you can tell me to publish, confirm the button, request changes, or cancel. Every website change needs a separate confirmation of the latest preview.',
-  'Mention me again in each follow-up in the same thread. This Slack installation only delivers @mentions to me.',
+  'Mention me and write normally. I can turn a text, a document or an idea into an article, change anything in a draft or a live article, and use or create a cover picture.',
+  '*Long texts:* attach a Word (.docx), PDF, .txt or .md file to a message that mentions me. You can also send a text in several parts; I put them together.',
+  '*Changes:* just say what should be different, for example “make the introduction shorter” or “add this section at the end”. I change only that part and show what changed, with a link to the full preview. “Undo” goes back one version.',
+  '*Publishing:* nothing goes live until you press the publish button or tell me to publish the version you have seen.',
+  'Mention me in every message, also when you attach a file. Slack does not show me anything else.',
 ].join('\n\n');
 
 // A confirmation can only enqueue the exact snapshot shown in its original thread.
@@ -38,6 +43,13 @@ export async function decideReview(input: {
   const current = await (await getConversationStore()).get(input.threadId);
   if (current.activeReviewId !== input.reviewId) return 'Use the latest preview in this thread.';
   return cancelConversation(input.threadId, input.userId);
+}
+
+// The adapter's plain text drops link addresses and list numbers. Text that will
+// be published is taken from the original event instead.
+function rawSlackText(raw: unknown): string | undefined {
+  const text = (raw as { text?: unknown } | null)?.text;
+  return typeof text === 'string' && text ? text : undefined;
 }
 
 let handlersRegistered = false;
@@ -87,7 +99,7 @@ export function getPublishingBot(): Chat {
         } else if (review.expiresAt <= Date.now() || review.status !== 'pending' || command.kind === 'status') {
           await thread.post(`Review ${review.id}: ${review.status === 'pending' && review.expiresAt <= Date.now() ? 'expired' : review.status}.${review.commitUrl ? ` Recovery history: ${review.commitUrl}` : ''}${review.failure ? ` ${review.failure}` : ''}`);
         } else {
-          await postReviewPreview(thread, review, config.siteUrl);
+          await postReviewPreview(thread, review, config.siteUrl, (await getReviewStore()).save);
         }
         return;
       }
@@ -101,12 +113,13 @@ export function getPublishingBot(): Chat {
         return;
       }
       if (message.text.length > MAX_MESSAGE_LENGTH) {
-        await thread.post(`Your message is ${message.text.length.toLocaleString('en-US')} characters long. I can read up to ${MAX_MESSAGE_LENGTH.toLocaleString('en-US')} in one message, so I have not started anything. Please shorten the text and send it again.`);
+        await thread.post(`Your message is ${message.text.length.toLocaleString('en-US')} characters long. I can read up to ${MAX_MESSAGE_LENGTH.toLocaleString('en-US')} in one message, so I have not started anything. Please attach the text as a Word, PDF or .txt file to a message that mentions me.`);
         return;
       }
       const conversation = await (await getConversationStore()).get(thread.id);
       const active = conversation.activeReviewId ? await (await getReviewStore()).get(conversation.activeReviewId) : null;
-      if (active && !conversation.busyJobId && isExplicitConfirmation(message.text, active.kind)) {
+      const hasAttachments = message.attachments.length > 0;
+      if (active && !active.unseen && !hasAttachments && !conversation.busyJobId && isExplicitConfirmation(message.text, active.kind)) {
         await thread.post(await confirmCurrent(active.id, thread.id, message.author.userId));
         return;
       }
@@ -117,11 +130,20 @@ export function getPublishingBot(): Chat {
         await conversations.save(thread.id, { ...current, pendingTurnIds: [...new Set([...(current.pendingTurnIds ?? []), context.jobId])] });
       });
       try {
-        await enqueueJob({ stage: 'agent-start', context, text: message.text, cover: getQueuedCover(message), seenReviewId: !conversation.busyJobId && active?.status === 'pending' ? active.id : null, pollCount: 0 } as AgentJob);
+        const { cover, documents } = sortAttachments(message.toJSON().attachments);
+        await enqueueJob({ stage: 'agent-start', context, text: message.text || '(no text)', rawText: rawSlackText(message.raw), cover, documents, seenReviewId: !conversation.busyJobId && active?.status === 'pending' && !active.unseen ? active.id : null, pollCount: 0 } as AgentJob);
       } catch (error) {
         await conversations.cancelTask(context.jobId);
         await releaseAgentTurn(context);
         throw error;
+      }
+      // Shown at once and later replaced by the answer. The request is already
+      // queued, so a failure here must not be reported as a failed request.
+      try {
+        const reply = await thread.post(message.attachments.some((file) => !isImage(file)) ? 'Reading your file …' : 'Working on it …');
+        await conversations.setReply(context.jobId, reply.id);
+      } catch (error) {
+        console.warn('Could not post the working message', error);
       }
 
     } catch (error) {

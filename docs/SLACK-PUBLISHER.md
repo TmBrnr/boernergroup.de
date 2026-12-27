@@ -4,6 +4,23 @@ Authorised publishers can create, update, and delete newsroom articles in Slack.
 Every website change requires a preview and a separate explicit confirmation.
 No model response can directly publish, overwrite, or delete content.
 
+## Workflow
+
+```text
+Slack mention (text and files)
+  └─ webhook: permission check, "Working on it …"
+       └─ agent: saves long texts and files, picks a tool, answers in the same message
+            ├─ question or advice ───────────── answer only
+            ├─ new article ── research (optional) ── structure or full text ─┐
+            ├─ live article ── opened silently ── edit ──────────────────────┤
+            └─ draft ── edit / undo / cover ─────────────────────────────────┤
+                                                                             ▼
+                              one card: change, preview link, Publish, Discard
+                                       │ further request → new version, old card closed
+                                       ▼ explicit confirmation of the version shown
+                              one Git commit ── live check ── "The article is live"
+```
+
 ## Conversational editor
 
 Mention the bot in a Slack thread, then keep mentioning it in that same thread
@@ -12,7 +29,10 @@ unmentioned replies are not delivered. English and German free-text requests wor
 
 ```text
 @Boerner Publisher turn this into a blog post, please: <brief or complete article>
+@Boerner Publisher make an article from the attached document          (+ .docx, .pdf, .txt or .md)
+@Boerner Publisher add the attached part 2 to <newsroom URL>            (+ document)
 @Boerner Publisher make the introduction shorter
+@Boerner Publisher undo that
 @Boerner Publisher ändere die Überschrift und mache den Ton sachlicher
 @Boerner Publisher generate a cover showing the Frankfurt skyline
 @Boerner Publisher remove the text from the current cover
@@ -38,17 +58,49 @@ clarification. The current article's slug is
 available through `read_draft`, including after publication, so a cover change
 in its thread can prepare a live update without asking for the URL again.
 
-Article text the user supplies reaches the writer verbatim from Slack. The agent
-only names which message holds it (`supplied_text`: this message, the most recent
-long message earlier in the thread, or none) and never copies the text into its
-own brief. Messages longer than 40,000 characters are rejected with an
-explanation instead of being cut off.
+### Long texts and documents
+
+Every message of 400 characters or more and every readable attachment is saved
+word for word for seven days under an ID that is valid in its thread (`T1`, `T2`
+and so on). The agent sees the ID, origin, length, opening and closing of each
+text and names the IDs to use, in reading order. It never copies article text
+itself, so a text can arrive in several messages and files.
+
+- Readable files: Word (`.docx`), PDF with selectable text, `.txt` and `.md`, up
+  to 10 MB each and 60,000 characters per article. Slack text snippets, which
+  Slack creates from long pasted text, count as text files.
+- For other types, scans and damaged files, the bot states the reason and what to
+  send instead.
+- A file reaches the bot only if the same message mentions it. Files posted
+  without a mention are not delivered by the installed Slack app.
+- Messages longer than 40,000 characters are rejected with the advice to attach
+  the text as a file.
+
+### How drafts and edits are written
+
+The model does not retype text that should stay as it is:
+
+- **New article, published as written** (`preserve_wording`): the model returns
+  title, description, categories and structure. The code assembles the body from
+  the numbered blocks of the supplied text.
+- **New article from a topic, or a rewrite**: the model writes the whole article.
+- **Every edit**: the draft is split into numbered blocks. The model returns
+  operations (replace, insert, delete) and the code applies them. Other blocks
+  cannot change. Supplied text is inserted by reference, word for word. An edit
+  that does not fit the draft is rejected and tried again.
+
+The preview card warns when 40 or more words of a supplied text were left out.
+`undo_change` restores the previous version as a new preview.
+
+If a background AI response fails or stalls, the publisher starts a new one, up to
+three in total, then explains the problem in plain words. Provider messages and
+request IDs appear only in the server logs.
 
 Before a preview is shown, the publisher checks that:
 
 - the writer did not decline. If the text is missing or unclear, the writer
   returns a question, which is posted instead of a preview;
-- the draft keeps the supplied text: at least 60% of its length and most of its
+- a retyped draft keeps the supplied text: at least 60% of its length and most of its
   vocabulary. This catches summaries and replies written into the article body.
   It applies only when the text is to be published as written
   (`preserve_wording`), not when the user asked to translate, shorten or rewrite
@@ -72,11 +124,15 @@ uploading and in each follow-up; ordinary unmentioned replies are not delivered.
 
 ## Slack preview and confirmation
 
-1. The agent prepares an immutable draft in Redis. It posts **all article text**
-   in Slack, split into messages when needed, plus categories, sources, the cover,
-   and confirmation/cancellation controls. There is no website draft page or
-   draft content commit. An expiring opaque image endpoint supplies the inline
-   Slack cover; the article itself stays in Redis and Slack.
+1. The agent prepares an immutable draft in Redis and posts **one compact card**:
+   what changed, the changed passage if it is short, the word count, and buttons.
+   **Open preview** leads to `/publisher/preview/<token>`, which shows the whole
+   article as it will look on the website. The article text is not posted in
+   Slack. The link is private and unguessable, is not indexed, offers no actions,
+   and stops working when the version is replaced, discarded or 24 hours old.
+   Older cards are closed in place, so only the newest one has buttons.
+   Opening a live article for editing shows no card until something has changed,
+   and a version that was never shown cannot be confirmed.
 2. Ask for wording, title, structure, factual, or cover changes in the same
    thread. Text revisions preserve the cover; cover revisions preserve the text.
    New factual additions use research. Covers can be newly generated, edited,
@@ -88,6 +144,7 @@ uploading and in each follow-up; ordinary unmentioned replies are not delivered.
    `ja, das passt – bitte veröffentlichen`. A separate explicit message after the preview is needed.
    A request such as “make it shorter and publish” cannot approve the resulting
    unseen revision. Conditional approvals and a plain “okay” are not sufficient.
+   A message with an attachment never approves the version shown before it.
    Deletion needs explicit deletion approval, such as `ja löschen`, rather than
    publication approval. `confirm <review-id>` remains supported.
 4. Cancel stops pending draft work and invalidates its approval. It does not
@@ -125,7 +182,7 @@ key, scope, or service is required. Image generation adds OpenAI API usage.
 (default `gpt-image-2.5-sunburst`).
 
 Deploy the Node site to the Git-connected Vercel project. Static export supports
-the public website but excludes the Slack API and inline cover endpoint.
+the public website but excludes the Slack API, preview page and cover endpoint.
 
 Required configuration is listed in `.env.example`:
 
@@ -179,6 +236,7 @@ through its deployment environment. Each function stays within its configured
 
 ```bash
 npm run test:publisher-images  # focused uploaded-image and generated-cover checks
+npm run test:publisher-editing # documents, multi-part text, block edits, cards, AI restarts
 npm run test:publisher-agent   # focused conversational editor and approval checks
 npm run test:publisher-research # optional research and draft tool checks
 npm run test:publisher         # offline regression tests; no external writes

@@ -7,7 +7,8 @@ export const maxDuration = 60;
 
 const queueHandler = handleCallback(processPublishingJob, {
   visibilityTimeoutSeconds: 60,
-  // Propagate failures as HTTP 500 so the platform triggers durable redelivery.
+  // Redeliver soon. Without this, a failed step waits about five minutes.
+  retry: (_error, metadata) => ({ afterSeconds: Math.min(60, 10 * metadata.deliveryCount) }),
 });
 
 export function POST(request: Request): Promise<Response> {

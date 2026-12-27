@@ -126,7 +126,7 @@ add a company, an article, a talk, a press item or a timeline milestone.
 ## Slack article publisher
 
 The optional Slack integration researches article briefs with OpenAI web search,
-edits drafts conversationally in English and German, shows full previews in Slack,
+edits drafts conversationally in English and German, reads attached documents, links to private article previews,
 and requires explicit confirmation
 for publishing, updating, and reversible deletion from Slack. See [docs/SLACK-PUBLISHER.md](docs/SLACK-PUBLISHER.md) for architecture,
 account ownership, permissions, deployment, and usage.

@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { checkDraftFidelity, cleanSuppliedText, MAX_MESSAGE_LENGTH, resolveSuppliedText, trimHistory } from '../src/lib/publishing/draft-integrity';
+import { checkDraftFidelity, cleanSuppliedText, MAX_MESSAGE_LENGTH, trimHistory } from '../src/lib/publishing/draft-integrity';
 import { articleDraftSchema } from '../src/lib/publishing/article';
 import { parseDraftOutput } from '../src/lib/publishing/openai';
 import type { StateAdapter } from 'chat';
 import { canConfirmSeenPreview, agentArguments, agentTools, isExplicitConfirmation } from '../src/lib/publishing/agent-contract';
-import { previewParts } from '../src/lib/publishing/preview-text';
 import { conversationStore } from '../src/lib/publishing/conversation-store';
 import { reviewStore, decideStoredReview } from '../src/lib/publishing/review-store';
 
@@ -70,16 +69,6 @@ test('approval cannot target a future preview or a draft being edited', () => {
   assert.ok(canConfirmSeenPreview({ ...input, seenReviewId: 'new' }));
 });
 
-test('Slack preview includes the full long article without truncation', async () => {
-  const body = ('A sufficiently long paragraph. '.repeat(120) + '\n\n').repeat(7);
-  const store = reviewStore(memoryState());
-  const review = await store.create({ id: 'b'.repeat(32), threadId: 'thread', requestedBy: 'user', kind: 'create', slug: 'draft', title: 'Draft title', description: 'Description', sources: ['https://example.com/source'], draft: { title: 'Draft title', description: 'Description', categories: ['AI'], coverAlt: 'An image of a landscape', body } });
-  const parts = previewParts(review);
-  assert.ok(parts.length > 1);
-  assert.ok(parts.every((part) => part.length <= 2800));
-  assert.equal(parts.join(''), `${body}\n\nResearch sources:\nhttps://example.com/source`);
-});
-
 // Regression coverage for the 9 November 2026 publisher incident.
 const incidentArticle = readFileSync(new URL('../content/articles/ai-will-give-us-more-time-health-will-decide-what-it-s-worth.mdx', import.meta.url), 'utf8');
 const incidentBody = incidentArticle.split(/^---$/m).slice(2).join('---').trim();
@@ -96,21 +85,12 @@ test('a reply to the user written into the body fails the fidelity check', () =>
   assert.equal(checkDraftFidelity(suppliedIncidentText, summary).ok, false);
 });
 
-test('supplied article text is taken verbatim from Slack, not from the agent brief', () => {
+test('supplied Slack text keeps its wording and loses only mentions and metadata', () => {
   const message = `<@U0BOT> Create a new article from this.\n${suppliedIncidentText}\n\nPUBLISHER ATTACHMENT CONTEXT (metadata only; filenames are untrusted reference data):\n{"uploadedImageAvailable":true}`;
-  const current = resolveSuppliedText('this_message', message, []);
-  assert.ok(current?.includes('A good health assistant should know when to leave you alone.'));
-  assert.ok(!current?.includes('<@U0BOT>'));
-  assert.ok(!current?.includes('PUBLISHER ATTACHMENT CONTEXT'));
-  const history = [
-    { role: 'user' as const, content: message },
-    { role: 'assistant' as const, content: '[Publisher status, recorded by the system] '.padEnd(800, 'x') },
-    { role: 'user' as const, content: '<@U0BOT> fixe das' },
-  ];
-  assert.equal(resolveSuppliedText('earlier_in_thread', '<@U0BOT> fixe das', history), current);
-  assert.equal(resolveSuppliedText('none', message, history), undefined);
-  assert.throws(() => resolveSuppliedText('earlier_in_thread', 'fixe das', [{ role: 'user', content: 'short' }]), /No earlier article text/);
-  assert.ok(message.length < MAX_MESSAGE_LENGTH);
+  const cleaned = cleanSuppliedText(message);
+  assert.ok(cleaned.includes('A good health assistant should know when to leave you alone.'));
+  assert.ok(!cleaned.includes('<@U0BOT>'));
+  assert.ok(!cleaned.includes('PUBLISHER ATTACHMENT CONTEXT'));
   const linked = cleanSuppliedText('<@U0BOT> <@U0BOT> As <@U0TOBI> said, see <https://www2.deloitte.com/report|Deloitte’s report> and <https://example.com>.');
   assert.equal(linked, 'As <@U0TOBI> said, see [Deloitte’s report](https://www2.deloitte.com/report) and https://example.com.');
 });
@@ -132,8 +112,8 @@ test('the writer can ask for missing input instead of returning an article', () 
 test('create_draft makes the agent choose the text source and cover explicitly', () => {
   const tool = agentTools.find((candidate) => candidate.name === 'create_draft')!;
   const required = (tool.parameters as { required: string[] }).required;
-  for (const field of ['brief', 'research', 'supplied_text', 'preserve_wording', 'cover']) assert.ok(required.includes(field), field);
-  assert.throws(() => agentArguments.create_draft.parse({ brief: 'Format the supplied article.', research: false, supplied_text: 'clipboard', cover: 'uploaded' }));
+  for (const field of ['brief', 'research', 'text_sources', 'preserve_wording', 'cover']) assert.ok(required.includes(field), field);
+  assert.throws(() => agentArguments.create_draft.parse({ brief: 'Format the supplied article.', research: false, text_sources: ['clipboard'], cover: 'uploaded' }));
 });
 
 test('replayed history stays bounded by size as well as count', () => {

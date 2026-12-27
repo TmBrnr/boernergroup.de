@@ -1,6 +1,7 @@
 import OpenAI from 'openai';
 import { zodTextFormat } from 'openai/helpers/zod';
 import { z } from 'zod';
+import { AiResponseError } from './ai-retry';
 import type { PublishingConfig } from './config';
 import { AGENT_INSTRUCTIONS, agentTools } from './agent-contract';
 
@@ -8,7 +9,9 @@ type AiConfig = Pick<PublishingConfig, 'openAiApiKey' | 'openAiModel' | 'openAiR
 export async function startAgentResponse(input: OpenAI.Responses.ResponseInputItem[], config: AiConfig, id: string) {
   const client = new OpenAI({ apiKey: config.openAiApiKey });
   return client.responses.create({
-    model: config.openAiModel, reasoning: { effort: config.openAiReasoningEffort }, instructions: AGENT_INSTRUCTIONS,
+    // This step only picks tools and writes short replies, several times per
+    // request. The configured effort applies to writing and editing.
+    model: config.openAiModel, reasoning: { effort: 'low' }, instructions: AGENT_INSTRUCTIONS,
     input, tools: agentTools, parallel_tool_calls: false, background: true, store: false,
     include: ['reasoning.encrypted_content'],
   }, { idempotencyKey: `publisher-agent-${id}` });
@@ -16,7 +19,7 @@ export async function startAgentResponse(input: OpenAI.Responses.ResponseInputIt
 export async function pollAgentResponse(responseId: string, config: AiConfig) {
   const response = await new OpenAI({ apiKey: config.openAiApiKey }).responses.retrieve(responseId);
   if (response.status === 'queued' || response.status === 'in_progress') return null;
-  if (response.status !== 'completed') throw new Error(`OpenAI did not complete the agent response: ${response.error?.message ?? response.status}.`);
+  if (response.status !== 'completed') throw new AiResponseError(`OpenAI did not complete the agent response: ${response.error?.message ?? response.status}.`);
   return response;
 }
 export async function startCoverImage(prompt: string, source: string | undefined, config: AiConfig, id: string) {

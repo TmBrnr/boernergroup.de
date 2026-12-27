@@ -2,6 +2,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import type { StateAdapter } from 'chat';
 
 import type { ArticleDraft, PreparedArticle, PreparedCover } from './article';
+import type { DraftChange } from './draft-edits';
 
 export const REVIEW_TTL_MS = 24 * 60 * 60 * 1_000;
 const OPERATION_TTL_MS = 7 * REVIEW_TTL_MS;
@@ -29,6 +30,16 @@ export type Review = {
   commitUrl?: string;
   failure?: string;
   deployHookRequested?: boolean;
+  // The Slack card for this version, so it can be updated in place.
+  messageId?: string;
+  // Prepared for editing but never shown to the user, so it cannot be confirmed.
+  unseen?: boolean;
+  // The version this one replaced, for undo.
+  previousId?: string;
+  change?: DraftChange;
+  // Words of the supplied text that are not in this version.
+  unusedWords?: number;
+  coverChanged?: boolean;
 };
 
 export class ReviewBusyError extends Error {
@@ -62,6 +73,15 @@ export function reviewStore(state: StateAdapter) {
       const lock = await state.acquireLock(`review-lock:${id}`, 120_000);
       if (!lock) throw new ReviewBusyError();
       try { return await operation(); } finally { await state.releaseLock(lock); }
+    },
+    // Waits for a step that is just posting to Slack instead of failing at once.
+    async lockedSoon<T>(id: string, operation: () => Promise<T>): Promise<T> {
+      for (let attempt = 0; ; attempt++) {
+        try { return await this.locked(id, operation); } catch (error) {
+          if (!(error instanceof ReviewBusyError) || attempt >= 30) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+      }
     },
   };
 }
@@ -102,13 +122,14 @@ export async function decideStoredReview(
       }
       if (review.status !== 'pending') return `This review is already ${review.status}. No additional change was queued.`;
       if (review.expiresAt <= Date.now()) return 'This preview expired. Request a new preview before confirming.';
+      if (review.unseen && input.action === 'confirm') return 'This version has not been shown yet. Ask me to show the preview first.';
       if (input.action === 'cancel') {
         await store.save({ ...review, status: 'cancelled' });
         return 'Cancelled. No website change will be made.';
       }
       dispatch = { ...review, status: 'approved', approvedBy: input.userId, dispatched: true };
       await store.save(dispatch);
-      return `Confirmed ${review.kind} of “${review.title}”. I will apply the change and check the live website before reporting completion.`;
+      return `Confirmed ${review.kind} of “${review.title}”. I will post the link here once the change is live, usually within two minutes.`;
     });
     if (!dispatch) return reply;
     try {
